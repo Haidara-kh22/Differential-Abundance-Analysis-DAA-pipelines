@@ -1,0 +1,2753 @@
+---
+title: "long_github_version"
+author: "Haidara Kheder"
+date: "2026-03-27"
+output: html_document
+---
+```{r}
+
+
+library(tidyverse)
+library(dplyr)
+library(data.table)
+setwd("~/deseqing_gut/abundance_project/hobotnica_wgs/")
+
+
+
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readxl)
+library(phyloseq)
+
+# =========================================================
+# 1) DEFINE WGS DATASETS
+# =========================================================
+wgs_dirs <- c(
+  "cd", "crc", "fecal_comp", "foct",
+  "hiv", "microbiota_den", "od", "mcrc", "oc", "biofilm"
+)
+
+# =========================================================
+# 2) IMPORT BACTERIAL TABLES
+# =========================================================
+bacterial_data <- list()
+
+for (dir_suffix in wgs_dirs) {
+  file_path <- file.path(
+    paste0("wgs_", dir_suffix),
+    paste0("bacteria_merge_", dir_suffix, ".tsv")
+  )
+
+  if (file.exists(file_path)) {
+    tryCatch(
+      {
+        df <- read.table(
+          file_path,
+          sep = "\t",
+          header = TRUE,
+          check.names = FALSE,
+          stringsAsFactors = FALSE,
+          quote = "",
+          comment.char = "",
+          fill = TRUE
+        )
+
+        if ("X" %in% colnames(df)) {
+          rownames(df) <- df$X
+          df$X <- NULL
+        }
+
+        bacterial_data[[dir_suffix]] <- df
+
+        cat(
+          "Loaded:", dir_suffix, "-",
+          nrow(df), "rows x", ncol(df), "columns\n"
+        )
+      },
+      error = function(e) {
+        cat("Error loading", dir_suffix, ":", conditionMessage(e), "\n")
+      }
+    )
+  } else {
+    cat("Warning: File not found -", file_path, "\n")
+  }
+}
+
+cat("\n=== Summary ===\n")
+cat("Total datasets loaded:", length(bacterial_data), "\n")
+
+
+# =========================================================
+# 3) CONVERT TO TAXA x SAMPLES MATRICES
+# =========================================================
+bacterial_matrices <- list()
+
+for (dataset_name in names(bacterial_data)) {
+  cat("Pivoting:", dataset_name, "\n")
+  df <- bacterial_data[[dataset_name]]
+
+  if (ncol(df) == 2) {
+    bacterial_matrices[[dataset_name]] <- as.data.frame(df)
+    cat("  Already in wide format -", nrow(df), "taxa x", ncol(df), "samples\n")
+  } else if (ncol(df) == 3) {
+    col_names <- colnames(df)
+    cat("  Columns:", paste(col_names, collapse = ", "), "\n")
+
+    df_agg <- df %>%
+      group_by(across(all_of(c(col_names[1], col_names[2])))) %>%
+      summarise(
+        !!col_names[3] := sum(as.numeric(.data[[col_names[3]]]), na.rm = TRUE),
+        .groups = "drop"
+      )
+
+    wide_df <- df_agg %>%
+      pivot_wider(
+        names_from  = all_of(col_names[1]),
+        values_from = all_of(col_names[3]),
+        id_cols     = all_of(col_names[2]),
+        values_fill = 0
+      ) %>%
+      as.data.frame()
+
+    taxa_col <- colnames(wide_df)[1]
+    rownames(wide_df) <- wide_df[[taxa_col]]
+    wide_df[[taxa_col]] <- NULL
+
+    bacterial_matrices[[dataset_name]] <- wide_df
+    cat("  Pivoted to wide format -", nrow(wide_df), "taxa x", ncol(wide_df), "samples\n")
+  } else {
+    cat("  Skipped:", dataset_name, "- unsupported structure with", ncol(df), "columns\n")
+  }
+}
+
+cat("\n=== Pivot Summary ===\n")
+cat("Total matrices created:", length(bacterial_matrices), "\n")
+
+
+# =========================================================
+# 4) MATCH METADATA
+# =========================================================
+clean_sample_names <- function(x) {
+  str_extract(x, "^[A-Za-z]+[0-9]+")
+}
+
+clean_matrices <- list()
+clean_metadata <- list()
+
+for (dataset_name in names(bacterial_matrices)) {
+  cat("Processing metadata for:", dataset_name, "\n")
+
+  dir_path <- file.path(paste0("wgs_", dataset_name))
+  files <- list.files(dir_path, full.names = TRUE)
+
+  candidates <- files[grepl("metadata|SraRunTable", files, ignore.case = TRUE)]
+  candidates <- candidates[!dir.exists(candidates)]
+
+  best_meta_df <- NULL
+  best_match_count <- -1
+  best_file_name <- ""
+
+  if (length(candidates) > 0) {
+    cat("  Found candidates:", paste(basename(candidates), collapse = ", "), "\n")
+
+    for (cand in candidates) {
+      temp_df <- NULL
+
+      tryCatch(
+        {
+          if (grepl("\\.csv$", cand, ignore.case = TRUE)) {
+            temp_df <- read.csv(cand, check.names = FALSE, stringsAsFactors = FALSE)
+          } else if (grepl("\\.xlsx$|\\.xls$", cand, ignore.case = TRUE)) {
+            temp_df <- read_excel(cand)
+            temp_df <- as.data.frame(temp_df)
+          }
+
+          if (!is.null(temp_df) && "Run" %in% colnames(temp_df)) {
+            mat <- bacterial_matrices[[dataset_name]]
+            clean_cols <- clean_sample_names(colnames(mat))
+            matches <- intersect(temp_df$Run, clean_cols)
+
+            if (length(matches) > best_match_count) {
+              best_match_count <- length(matches)
+              best_meta_df <- temp_df
+              best_file_name <- basename(cand)
+            }
+          }
+        },
+        error = function(e) {}
+      )
+    }
+  }
+
+  if (!is.null(best_meta_df)) {
+    cat("  Selected metadata file:", best_file_name, "with", best_match_count, "matches\n")
+
+    meta_df <- best_meta_df
+    mat <- bacterial_matrices[[dataset_name]]
+
+    colnames(mat) <- clean_sample_names(colnames(mat))
+    common_samples <- intersect(meta_df$Run, colnames(mat))
+
+    if (length(common_samples) > 0) {
+      mat_clean <- mat[, common_samples, drop = FALSE]
+      meta_clean <- meta_df[meta_df$Run %in% common_samples, , drop = FALSE]
+      meta_clean <- meta_clean[match(common_samples, meta_clean$Run), , drop = FALSE]
+      rownames(meta_clean) <- meta_clean$Run
+
+      clean_matrices[[dataset_name]] <- as.data.frame(mat_clean)
+      clean_metadata[[dataset_name]] <- as.data.frame(meta_clean)
+
+      cat("  Final matched samples:", length(common_samples), "\n")
+    } else {
+      cat("  Warning: No matching samples found.\n")
+    }
+  } else {
+    cat("  Warning: No valid metadata file found in", dir_path, "\n")
+  }
+}
+
+cat("\n=== Matching Summary ===\n")
+cat("Datasets with matched metadata:", length(clean_matrices), "\n")
+
+
+# =========================================================
+# 5) COLLAPSE TO GENUS LEVEL
+# =========================================================
+cat("\n=== Aggregating matrices to Genus level ===\n")
+
+for (dataset_name in names(clean_matrices)) {
+  mat <- clean_matrices[[dataset_name]]
+  original_rows <- nrow(mat)
+
+  keep_g <- grepl("\\|g:[^|]+", rownames(mat))
+  mat_g <- mat[keep_g, , drop = FALSE]
+
+  if (nrow(mat_g) == 0) {
+    cat("Dataset:", dataset_name, "- no genus annotations found, skipped\n\n")
+    next
+  }
+
+  genus_key <- sub("^(.*\\|g:[^|]+).*$", "\\1", rownames(mat_g))
+
+  mat_genus <- rowsum(
+    as.matrix(mat_g),
+    group = genus_key,
+    reorder = FALSE
+  )
+
+  clean_matrices[[dataset_name]] <- as.data.frame(mat_genus)
+
+  cat("Dataset:", dataset_name, "\n")
+  cat("  Original taxa:", original_rows, "\n")
+  cat("  Rows with genus annotation:", nrow(mat_g), "\n")
+  cat("  Collapsed genera:", nrow(mat_genus), "\n\n")
+}
+
+
+# =========================================================
+# 6) BUILD TAXONOMY DATA FRAMES
+# =========================================================
+extract_taxonomy_df <- function(taxa_names) {
+  get_rank <- function(x, rank_letter) {
+    out <- sub(
+      paste0(".*(?:^|\\|)", rank_letter, ":([^|]*).*"),
+      "\\1",
+      x
+    )
+    out[!grepl(paste0("(?:^|\\|)", rank_letter, ":"), x)] <- NA
+    out[out == ""] <- NA
+    out
+  }
+
+  data.frame(
+    Kingdom = get_rank(taxa_names, "k"),
+    Phylum = get_rank(taxa_names, "p"),
+    Class = get_rank(taxa_names, "c"),
+    Order = get_rank(taxa_names, "o"),
+    Family = get_rank(taxa_names, "f"),
+    Genus = taxa_names,
+    stringsAsFactors = FALSE,
+    row.names = taxa_names
+  )
+}
+
+taxonomy_dfs <- list()
+
+for (dataset_name in names(clean_matrices)) {
+  mat <- clean_matrices[[dataset_name]]
+  taxa_names <- rownames(mat)
+
+  if (is.null(taxa_names)) {
+    cat("Skipping", dataset_name, "- no rownames found\n")
+    next
+  }
+
+  taxonomy_dfs[[dataset_name]] <- extract_taxonomy_df(taxa_names)
+
+  cat(
+    "Created taxonomy df for", dataset_name, "-",
+    nrow(taxonomy_dfs[[dataset_name]]), "taxa x",
+    ncol(taxonomy_dfs[[dataset_name]]), "ranks\n"
+  )
+}
+
+
+# =========================================================
+# 7) BASIC COUNT / SAMPLE FILTERING BEFORE DA
+#    - keep taxa with count >= 10 in at least 3 samples
+#    - keep only datasets with enough samples in group column
+# =========================================================
+filtered_matrices <- list()
+filtered_metadata <- list()
+filtered_taxonomy <- list()
+
+for (dataset_name in names(clean_matrices)) {
+  cat("\nPre-filtering:", dataset_name, "\n")
+
+  mat <- as.matrix(clean_matrices[[dataset_name]])
+  meta <- clean_metadata[[dataset_name]]
+  tax <- taxonomy_dfs[[dataset_name]]
+
+  storage.mode(mat) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("  Skipped: no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  mat <- mat[, rownames(meta), drop = FALSE]
+
+  if (ncol(mat) < 2) {
+    cat("  Skipped: < 2 samples after metadata filtering\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (length(grp_tab) < 2) {
+    cat("  Skipped: only one group present\n")
+    next
+  }
+
+  keep_taxa <- rowSums(mat >= 10, na.rm = TRUE) >= 3
+  mat_f <- mat[keep_taxa, , drop = FALSE]
+
+  if (nrow(mat_f) == 0) {
+    cat("  Skipped: no taxa after abundance filter\n")
+    next
+  }
+
+  tax_f <- tax[rownames(mat_f), , drop = FALSE]
+
+  filtered_matrices[[dataset_name]] <- mat_f
+  filtered_metadata[[dataset_name]] <- meta
+  filtered_taxonomy[[dataset_name]] <- tax_f
+
+  cat("  Samples kept:", ncol(mat_f), "\n")
+  cat("  Taxa kept:", nrow(mat_f), "\n")
+}
+
+
+
+
+
+## Chunk 2 — ANCOM-BC with variance filter, fallback loop, and tested counts
+
+
+
+library(ANCOMBC)
+library(phyloseq)
+
+# =========================================================
+# 1) ZERO-VARIANCE FILTER WITHIN GROUP
+# =========================================================
+filter_zero_var_within_group <- function(cts, group) {
+  group <- droplevels(factor(group))
+
+  var_by_group <- sapply(levels(group), function(g) {
+    idx <- which(group == g)
+
+    if (length(idx) <= 1) {
+      rep(0, nrow(cts))
+    } else {
+      apply(cts[, idx, drop = FALSE], 1, var)
+    }
+  })
+
+  if (is.vector(var_by_group)) {
+    var_by_group <- matrix(var_by_group, ncol = 1)
+  }
+
+  keep <- apply(var_by_group, 1, function(x) all(!is.na(x) & x > 0))
+  cts[keep, , drop = FALSE]
+}
+
+
+# =========================================================
+# 2) BUILD PHYLOSEQ OBJECT
+# =========================================================
+make_phyloseq_for_ancombc <- function(cts, meta, tax_df) {
+  cts <- as.matrix(cts)
+  storage.mode(cts) <- "numeric"
+
+  meta <- as.data.frame(meta)
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  tax_mat <- as.matrix(tax_df)
+  mode(tax_mat) <- "character"
+  tax_mat <- tax_mat[rownames(cts), , drop = FALSE]
+
+  OTU <- otu_table(cts, taxa_are_rows = TRUE)
+  TAX <- tax_table(tax_mat)
+  META <- sample_data(meta)
+
+  phyloseq(OTU, TAX, META)
+}
+
+
+# =========================================================
+# 3) SAFE ANCOM-BC RUNNER WITH FALLBACK
+#    - first applies within-group variance filter
+#    - then retries by removing taxa implicated in failed runs
+#    - stores tested counts and tested taxonomy
+# =========================================================
+run_ancombc_with_fallback <- function(cts,
+                                      meta,
+                                      tax_df,
+                                      dataset_name = "dataset",
+                                      fix_formula = "group",
+                                      group_var = "group",
+                                      alpha = 0.05,
+                                      max_iter = 20,
+                                      verbose = TRUE) {
+  cts <- as.matrix(cts)
+  storage.mode(cts) <- "numeric"
+  meta <- as.data.frame(meta)
+  tax_df <- as.data.frame(tax_df)
+
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  cts_work <- filter_zero_var_within_group(cts, group = meta[[group_var]])
+  tax_work <- tax_df[rownames(cts_work), , drop = FALSE]
+
+  if (nrow(cts_work) == 0) {
+    return(list(
+      success = FALSE,
+      dataset = dataset_name,
+      message = "No taxa remained after zero-variance filtering.",
+      tested_counts = NULL,
+      tested_taxonomy = NULL,
+      phyloseq = NULL,
+      output = NULL,
+      result = NULL,
+      removed_taxa = character(0)
+    ))
+  }
+
+  removed_taxa <- character(0)
+  iter <- 1
+
+  while (iter <= max_iter) {
+    if (verbose) {
+      cat("\n[", dataset_name, "] ANCOM-BC iteration", iter, "\n")
+      cat("  Taxa:", nrow(cts_work), "| Samples:", ncol(cts_work), "\n")
+    }
+
+    ps_obj <- make_phyloseq_for_ancombc(
+      cts = cts_work,
+      meta = meta,
+      tax_df = tax_work
+    )
+
+    fit <- tryCatch(
+      {
+        ancombc2(
+          data         = ps_obj,
+          tax_level    = NULL,
+          fix_formula  = fix_formula,
+          rand_formula = NULL,
+          p_adj_method = "BH",
+          prv_cut      = 0,
+          lib_cut      = 0,
+          group        = group_var,
+          struc_zero   = TRUE,
+          pseudo_sens  = TRUE,
+          alpha        = alpha,
+          verbose      = FALSE
+        )
+      },
+      error = function(e) e
+    )
+
+    if (!inherits(fit, "error")) {
+      if (verbose) cat("  ANCOM-BC completed successfully.\n")
+
+      return(list(
+        success = TRUE,
+        dataset = dataset_name,
+        message = "ANCOM-BC completed successfully.",
+        tested_counts = cts_work,
+        tested_taxonomy = tax_work,
+        phyloseq = ps_obj,
+        output = fit,
+        result = fit$res,
+        removed_taxa = removed_taxa
+      ))
+    }
+
+    err_msg <- conditionMessage(fit)
+    if (verbose) cat("  Error:", err_msg, "\n")
+
+    taxa_in_msg <- unique(unlist(regmatches(
+      err_msg,
+      gregexpr("Taxon[0-9]+|taxon[0-9]+|[A-Za-z0-9_.:-]+", err_msg)
+    )))
+
+    taxa_in_msg <- taxa_in_msg[taxa_in_msg %in% rownames(cts_work)]
+
+    if (length(taxa_in_msg) == 0) {
+      var_by_group <- sapply(levels(droplevels(factor(meta[[group_var]]))), function(g) {
+        idx <- which(meta[[group_var]] == g)
+        if (length(idx) <= 1) {
+          rep(0, nrow(cts_work))
+        } else {
+          apply(cts_work[, idx, drop = FALSE], 1, var)
+        }
+      })
+
+      if (is.vector(var_by_group)) {
+        var_by_group <- matrix(var_by_group, ncol = 1)
+      }
+
+      bad_taxa <- rownames(cts_work)[apply(var_by_group, 1, function(x) any(is.na(x) | x <= 0))]
+    } else {
+      bad_taxa <- taxa_in_msg
+    }
+
+    bad_taxa <- unique(bad_taxa)
+    bad_taxa <- bad_taxa[bad_taxa %in% rownames(cts_work)]
+
+    if (length(bad_taxa) == 0) {
+      return(list(
+        success = FALSE,
+        dataset = dataset_name,
+        message = paste("ANCOM-BC failed and no removable problematic taxa could be identified:", err_msg),
+        tested_counts = cts_work,
+        tested_taxonomy = tax_work,
+        phyloseq = ps_obj,
+        output = NULL,
+        result = NULL,
+        removed_taxa = removed_taxa
+      ))
+    }
+
+    if (verbose) {
+      cat("  Removing", length(bad_taxa), "problematic taxa and retrying.\n")
+    }
+
+    removed_taxa <- unique(c(removed_taxa, bad_taxa))
+    cts_work <- cts_work[!rownames(cts_work) %in% bad_taxa, , drop = FALSE]
+    tax_work <- tax_work[rownames(cts_work), , drop = FALSE]
+
+    if (nrow(cts_work) == 0) {
+      return(list(
+        success = FALSE,
+        dataset = dataset_name,
+        message = "All taxa were removed during fallback filtering.",
+        tested_counts = NULL,
+        tested_taxonomy = NULL,
+        phyloseq = NULL,
+        output = NULL,
+        result = NULL,
+        removed_taxa = removed_taxa
+      ))
+    }
+
+    iter <- iter + 1
+  }
+
+  list(
+    success = FALSE,
+    dataset = dataset_name,
+    message = paste("ANCOM-BC did not converge successfully after", max_iter, "iterations."),
+    tested_counts = cts_work,
+    tested_taxonomy = tax_work,
+    phyloseq = NULL,
+    output = NULL,
+    result = NULL,
+    removed_taxa = removed_taxa
+  )
+}
+
+
+# =========================================================
+# 4) RUN ANCOM-BC 
+# =========================================================
+ancombc_results <- list()
+ancombc_tested_counts <- list()
+ancombc_tested_taxonomy <- list()
+ancombc_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running ANCOM-BC for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- filtered_matrices[[dataset_name]]
+  meta <- filtered_metadata[[dataset_name]]
+  tax <- filtered_taxonomy[[dataset_name]]
+
+  # Make stable taxon IDs before ANCOM-BC
+  tax_ids <- paste0("Taxon", seq_len(nrow(cts)))
+  rownames(cts) <- tax_ids
+  rownames(tax) <- tax_ids
+
+  fit <- run_ancombc_with_fallback(
+    cts = cts,
+    meta = meta,
+    tax_df = tax,
+    dataset_name = dataset_name,
+    fix_formula = "group",
+    group_var = "group",
+    alpha = 0.05,
+    max_iter = 20,
+    verbose = TRUE
+  )
+
+  ancombc_results[[dataset_name]] <- fit
+  ancombc_tested_counts[[dataset_name]] <- fit$tested_counts
+  ancombc_tested_taxonomy[[dataset_name]] <- fit$tested_taxonomy
+
+  if (isTRUE(fit$success)) {
+    res_obj <- fit$result
+
+    res_table <- NULL
+    if (is.list(res_obj)) {
+      if ("diff_abn" %in% names(res_obj)) {
+        res_table <- as.data.frame(res_obj$diff_abn)
+      } else if ("res" %in% names(res_obj)) {
+        res_table <- as.data.frame(res_obj$res)
+      }
+    }
+    if (is.null(res_table)) {
+      res_table <- as.data.frame(res_obj)
+    }
+
+    ancombc_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = TRUE,
+      n_samples_tested = ncol(fit$tested_counts),
+      n_taxa_tested = nrow(fit$tested_counts),
+      n_taxa_removed_fallback = length(fit$removed_taxa),
+      stringsAsFactors = FALSE
+    )
+
+    cat("Completed:", dataset_name, "\n")
+    cat("  Samples tested:", ncol(fit$tested_counts), "\n")
+    cat("  Taxa tested:", nrow(fit$tested_counts), "\n")
+    cat("  Removed during fallback:", length(fit$removed_taxa), "\n")
+  } else {
+    ancombc_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = if (!is.null(fit$tested_counts)) ncol(fit$tested_counts) else NA,
+      n_taxa_tested = if (!is.null(fit$tested_counts)) nrow(fit$tested_counts) else NA,
+      n_taxa_removed_fallback = length(fit$removed_taxa),
+      message = fit$message,
+      stringsAsFactors = FALSE
+    )
+
+    cat("Failed:", dataset_name, "\n")
+    cat("  Reason:", fit$message, "\n")
+  }
+}
+
+ancombc_summary_df <- bind_rows(ancombc_summary)
+
+cat("\n=== ANCOM-BC Summary ===\n")
+print(ancombc_summary_df)
+
+save.image("ancombc_results_wgs.RData")
+
+ancombc_res_tables <- list()
+
+for (dataset_name in names(ancombc_results)) {
+  fit <- ancombc_results[[dataset_name]]
+
+  if (!isTRUE(fit$success)) next
+
+  res_obj <- fit$result
+  res_table <- NULL
+
+  if (is.list(res_obj)) {
+    if ("diff_abn" %in% names(res_obj)) {
+      res_table <- as.data.frame(res_obj$diff_abn)
+    } else if ("res" %in% names(res_obj)) {
+      res_table <- as.data.frame(res_obj$res)
+    }
+  }
+
+  if (is.null(res_table)) {
+    res_table <- as.data.frame(res_obj)
+  }
+
+  res_table$taxon <- rownames(res_table)
+
+  if (!is.null(ancombc_tested_taxonomy[[dataset_name]])) {
+    res_table <- res_table %>%
+      left_join(
+        ancombc_tested_taxonomy[[dataset_name]] %>%
+          tibble::rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  ancombc_res_tables[[dataset_name]] <- res_table
+}
+
+
+
+```
+
+
+```{r}
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readxl)
+library(phyloseq)
+
+wgs_dirs <- c(
+  "cd", "crc", "fecal_comp", "foct",
+  "hiv", "microbiota_den", "od", "mcrc", "oc", "biofilm"
+)
+
+# =========================================================
+# 2) IMPORT BACTERIAL TABLES
+# =========================================================
+bacterial_data <- list()
+
+for (dir_suffix in wgs_dirs) {
+  file_path <- file.path(
+    paste0("wgs_", dir_suffix),
+    paste0("bacteria_merge_", dir_suffix, ".tsv")
+  )
+
+  if (file.exists(file_path)) {
+    tryCatch({
+      df <- read.table(
+        file_path,
+        sep = "\t",
+        header = TRUE,
+        check.names = FALSE,
+        stringsAsFactors = FALSE,
+        quote = "",
+        comment.char = "",
+        fill = TRUE
+      )
+
+      if ("X" %in% colnames(df)) {
+        rownames(df) <- df$X
+        df$X <- NULL
+      }
+
+      bacterial_data[[dir_suffix]] <- df
+
+      cat(
+        "Loaded:", dir_suffix, "-",
+        nrow(df), "rows x", ncol(df), "columns\n"
+      )
+    }, error = function(e) {
+      cat("Error loading", dir_suffix, ":", conditionMessage(e), "\n")
+    })
+  } else {
+    cat("Warning: File not found -", file_path, "\n")
+  }
+}
+
+cat("\n=== Summary ===\n")
+cat("Total datasets loaded:", length(bacterial_data), "\n")
+
+
+# =========================================================
+# 3) CONVERT TO TAXA x SAMPLES MATRICES
+# =========================================================
+bacterial_matrices <- list()
+
+for (dataset_name in names(bacterial_data)) {
+  cat("Pivoting:", dataset_name, "\n")
+  df <- bacterial_data[[dataset_name]]
+
+  if (ncol(df) == 2) {
+    bacterial_matrices[[dataset_name]] <- as.data.frame(df)
+    cat("  Already in wide format -", nrow(df), "taxa x", ncol(df), "samples\n")
+
+  } else if (ncol(df) == 3) {
+    col_names <- colnames(df)
+    cat("  Columns:", paste(col_names, collapse = ", "), "\n")
+
+    df_agg <- df %>%
+      group_by(across(all_of(c(col_names[1], col_names[2])))) %>%
+      summarise(
+        !!col_names[3] := sum(as.numeric(.data[[col_names[3]]]), na.rm = TRUE),
+        .groups = "drop"
+      )
+
+    wide_df <- df_agg %>%
+      pivot_wider(
+        names_from  = all_of(col_names[1]),
+        values_from = all_of(col_names[3]),
+        id_cols     = all_of(col_names[2]),
+        values_fill = 0
+      ) %>%
+      as.data.frame()
+
+    taxa_col <- colnames(wide_df)[1]
+    rownames(wide_df) <- wide_df[[taxa_col]]
+    wide_df[[taxa_col]] <- NULL
+
+    bacterial_matrices[[dataset_name]] <- wide_df
+    cat("  Pivoted to wide format -", nrow(wide_df), "taxa x", ncol(wide_df), "samples\n")
+  } else {
+    cat("  Skipped:", dataset_name, "- unsupported structure with", ncol(df), "columns\n")
+  }
+}
+
+cat("\n=== Pivot Summary ===\n")
+cat("Total matrices created:", length(bacterial_matrices), "\n")
+
+
+# =========================================================
+# 4) MATCH METADATA
+# =========================================================
+clean_sample_names <- function(x) {
+  str_extract(x, "^[A-Za-z]+[0-9]+")
+}
+
+clean_matrices <- list()
+clean_metadata <- list()
+
+for (dataset_name in names(bacterial_matrices)) {
+  cat("Processing metadata for:", dataset_name, "\n")
+
+  dir_path <- file.path(paste0("wgs_", dataset_name))
+  files <- list.files(dir_path, full.names = TRUE)
+
+  candidates <- files[grepl("metadata|SraRunTable", files, ignore.case = TRUE)]
+  candidates <- candidates[!dir.exists(candidates)]
+
+  best_meta_df <- NULL
+  best_match_count <- -1
+  best_file_name <- ""
+
+  if (length(candidates) > 0) {
+    cat("  Found candidates:", paste(basename(candidates), collapse = ", "), "\n")
+
+    for (cand in candidates) {
+      temp_df <- NULL
+
+      tryCatch({
+        if (grepl("\\.csv$", cand, ignore.case = TRUE)) {
+          temp_df <- read.csv(cand, check.names = FALSE, stringsAsFactors = FALSE)
+        } else if (grepl("\\.xlsx$|\\.xls$", cand, ignore.case = TRUE)) {
+          temp_df <- read_excel(cand)
+          temp_df <- as.data.frame(temp_df)
+        }
+
+        if (!is.null(temp_df) && "Run" %in% colnames(temp_df)) {
+          mat <- bacterial_matrices[[dataset_name]]
+          clean_cols <- clean_sample_names(colnames(mat))
+          matches <- intersect(temp_df$Run, clean_cols)
+
+          if (length(matches) > best_match_count) {
+            best_match_count <- length(matches)
+            best_meta_df <- temp_df
+            best_file_name <- basename(cand)
+          }
+        }
+      }, error = function(e) {})
+    }
+  }
+
+  if (!is.null(best_meta_df)) {
+    cat("  Selected metadata file:", best_file_name, "with", best_match_count, "matches\n")
+
+    meta_df <- best_meta_df
+    mat <- bacterial_matrices[[dataset_name]]
+
+    colnames(mat) <- clean_sample_names(colnames(mat))
+    common_samples <- intersect(meta_df$Run, colnames(mat))
+
+    if (length(common_samples) > 0) {
+      mat_clean <- mat[, common_samples, drop = FALSE]
+      meta_clean <- meta_df[meta_df$Run %in% common_samples, , drop = FALSE]
+      meta_clean <- meta_clean[match(common_samples, meta_clean$Run), , drop = FALSE]
+      rownames(meta_clean) <- meta_clean$Run
+
+      clean_matrices[[dataset_name]] <- as.data.frame(mat_clean)
+      clean_metadata[[dataset_name]] <- as.data.frame(meta_clean)
+
+      cat("  Final matched samples:", length(common_samples), "\n")
+    } else {
+      cat("  Warning: No matching samples found.\n")
+    }
+  } else {
+    cat("  Warning: No valid metadata file found in", dir_path, "\n")
+  }
+}
+
+cat("\n=== Matching Summary ===\n")
+cat("Datasets with matched metadata:", length(clean_matrices), "\n")
+
+
+# =========================================================
+# 5) COLLAPSE TO GENUS LEVEL
+# =========================================================
+cat("\n=== Aggregating matrices to Genus level ===\n")
+
+for (dataset_name in names(clean_matrices)) {
+  mat <- clean_matrices[[dataset_name]]
+  original_rows <- nrow(mat)
+
+  keep_g <- grepl("\\|g:[^|]+", rownames(mat))
+  mat_g <- mat[keep_g, , drop = FALSE]
+
+  if (nrow(mat_g) == 0) {
+    cat("Dataset:", dataset_name, "- no genus annotations found, skipped\n\n")
+    next
+  }
+
+  genus_key <- sub("^(.*\\|g:[^|]+).*$", "\\1", rownames(mat_g))
+
+  mat_genus <- rowsum(
+    as.matrix(mat_g),
+    group = genus_key,
+    reorder = FALSE
+  )
+
+  clean_matrices[[dataset_name]] <- as.data.frame(mat_genus)
+
+  cat("Dataset:", dataset_name, "\n")
+  cat("  Original taxa:", original_rows, "\n")
+  cat("  Rows with genus annotation:", nrow(mat_g), "\n")
+  cat("  Collapsed genera:", nrow(mat_genus), "\n\n")
+}
+
+
+# =========================================================
+# 6) BUILD TAXONOMY DATA FRAMES
+# =========================================================
+extract_taxonomy_df <- function(taxa_names) {
+  get_rank <- function(x, rank_letter) {
+    out <- sub(
+      paste0(".*(?:^|\\|)", rank_letter, ":([^|]*).*"),
+      "\\1",
+      x
+    )
+    out[!grepl(paste0("(?:^|\\|)", rank_letter, ":"), x)] <- NA
+    out[out == ""] <- NA
+    out
+  }
+
+  data.frame(
+    Kingdom = get_rank(taxa_names, "k"),
+    Phylum  = get_rank(taxa_names, "p"),
+    Class   = get_rank(taxa_names, "c"),
+    Order   = get_rank(taxa_names, "o"),
+    Family  = get_rank(taxa_names, "f"),
+    Genus   = taxa_names,
+    stringsAsFactors = FALSE,
+    row.names = taxa_names
+  )
+}
+
+taxonomy_dfs <- list()
+
+for (dataset_name in names(clean_matrices)) {
+  mat <- clean_matrices[[dataset_name]]
+  taxa_names <- rownames(mat)
+
+  if (is.null(taxa_names)) {
+    cat("Skipping", dataset_name, "- no rownames found\n")
+    next
+  }
+
+  taxonomy_dfs[[dataset_name]] <- extract_taxonomy_df(taxa_names)
+
+  cat(
+    "Created taxonomy df for", dataset_name, "-",
+    nrow(taxonomy_dfs[[dataset_name]]), "taxa x",
+    ncol(taxonomy_dfs[[dataset_name]]), "ranks\n"
+  )
+}
+
+
+# =========================================================
+# 7) BASIC COUNT / SAMPLE FILTERING BEFORE DA
+#    - keep taxa with count >= 10 in at least 3 samples
+#    - keep only datasets with enough samples in group column
+# =========================================================
+filtered_matrices <- list()
+filtered_metadata <- list()
+filtered_taxonomy <- list()
+
+for (dataset_name in names(clean_matrices)) {
+  cat("\nPre-filtering:", dataset_name, "\n")
+
+  mat <- as.matrix(clean_matrices[[dataset_name]])
+  meta <- clean_metadata[[dataset_name]]
+  tax <- taxonomy_dfs[[dataset_name]]
+
+  storage.mode(mat) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("  Skipped: no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  mat <- mat[, rownames(meta), drop = FALSE]
+
+  if (ncol(mat) < 2) {
+    cat("  Skipped: < 2 samples after metadata filtering\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (length(grp_tab) < 2) {
+    cat("  Skipped: only one group present\n")
+    next
+  }
+
+  keep_taxa <- rowSums(mat >= 10, na.rm = TRUE) >= 3
+  mat_f <- mat[keep_taxa, , drop = FALSE]
+
+  if (nrow(mat_f) == 0) {
+    cat("  Skipped: no taxa after abundance filter\n")
+    next
+  }
+
+  tax_f <- tax[rownames(mat_f), , drop = FALSE]
+
+  filtered_matrices[[dataset_name]] <- mat_f
+  filtered_metadata[[dataset_name]] <- meta
+  filtered_taxonomy[[dataset_name]] <- tax_f
+
+  cat("  Samples kept:", ncol(mat_f), "\n")
+  cat("  Taxa kept:", nrow(mat_f), "\n")
+}
+
+head(clean_matrices[[1]])
+```
+
+
+
+```{r}
+
+library(MicrobiomeStat)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# LinDA differential abundance analysis
+# =========================================================
+
+linda_results <- list()
+linda_res_tables <- list()
+linda_tested_counts <- list()
+linda_tested_metadata <- list()
+linda_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running LinDA for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.data.frame(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- filtered_taxonomy[[dataset_name]]
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  meta$group <- factor(meta$group)
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  if (nlevels(droplevels(meta$group)) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  cts[] <- lapply(cts, function(x) as.numeric(as.character(x)))
+  cts <- as.data.frame(cts)
+
+  lib_sizes <- colSums(cts, na.rm = TRUE)
+  keep_lib <- lib_sizes > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  linda_tested_counts[[dataset_name]] <- cts
+  linda_tested_metadata[[dataset_name]] <- meta
+
+  # -----------------------------
+  # run LinDA
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      linda( cts, meta, "~ group",
+        alpha       = 0.05,
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    linda_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  linda_results[[dataset_name]] <- fit
+
+  out_tables <- fit$output
+
+  if (!is.null(out_tables) && length(out_tables) > 0) {
+    merged_tables <- list()
+
+    for (coef_name in names(out_tables)) {
+      tab <- as.data.frame(out_tables[[coef_name]])
+      tab$taxon <- rownames(tab)
+      tab$coefficient <- coef_name
+
+      if (!is.null(tax)) {
+        tax_sub <- tax[rownames(cts), , drop = FALSE]
+        tab <- tab %>%
+          left_join(
+            tax_sub %>% rownames_to_column("taxon"),
+            by = "taxon"
+          )
+      }
+
+      merged_tables[[coef_name]] <- tab
+    }
+
+    linda_res_tables[[dataset_name]] <- bind_rows(merged_tables)
+
+    n_sig <- if ("reject" %in% colnames(linda_res_tables[[dataset_name]])) {
+      sum(linda_res_tables[[dataset_name]]$reject, na.rm = TRUE)
+    } else {
+      NA_integer_
+    }
+
+    linda_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = TRUE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      n_significant = n_sig,
+      stringsAsFactors = FALSE
+    )
+
+    cat("LinDA OK\n")
+    cat("  Total tested taxa:", nrow(cts), "\n")
+    cat("  Samples tested:", ncol(cts), "\n")
+    cat("  Significant rows:", n_sig, "\n")
+
+  } else {
+    linda_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = "LinDA returned no output tables.",
+      stringsAsFactors = FALSE
+    )
+
+    cat("Failed:", dataset_name, "- LinDA returned no output tables.\n")
+  }
+}
+
+linda_summary_df <- bind_rows(linda_summary)
+
+cat("\n=== LinDA Summary ===\n")
+print(linda_summary_df)
+```
+
+```{r message=TRUE, warning=FALSE}
+library(DESeq2)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# DESeq2 differential abundance analysis
+# =========================================================
+
+deseq2_results <- list()
+deseq2_res_tables <- list()
+deseq2_tested_counts <- list()
+deseq2_tested_metadata <- list()
+deseq2_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running DESeq2 for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- filtered_taxonomy[[dataset_name]]
+
+  storage.mode(cts) <- "integer"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  meta$group <- factor(meta$group)
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(meta$group)
+
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (any(grp_tab < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  # remove zero-library samples
+  lib_sizes <- colSums(cts, na.rm = TRUE)
+  keep_lib <- lib_sizes > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  # remove all-zero taxa
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  deseq2_tested_counts[[dataset_name]] <- cts
+  deseq2_tested_metadata[[dataset_name]] <- meta
+
+  # -----------------------------
+  # run DESeq2
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      dds <- DESeqDataSetFromMatrix(
+        countData = round(cts),
+        colData   = meta,
+        design    = ~ group
+      )
+
+      dds <- DESeq(dds, quiet = TRUE)
+
+      res <- results(dds)
+
+      list(dds = dds, res = res)
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    deseq2_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  deseq2_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$res)
+  res_table$taxon <- rownames(res_table)
+
+  if (!is.null(tax)) {
+    res_table <- res_table %>%
+      left_join(
+        tax %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  deseq2_res_tables[[dataset_name]] <- res_table
+
+  n_sig <- sum(res_table$padj < 0.05, na.rm = TRUE)
+
+  deseq2_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts),
+    n_taxa_tested = nrow(cts),
+    n_significant = n_sig,
+    stringsAsFactors = FALSE
+  )
+
+  cat("DESeq2 OK\n")
+  cat("  Total tested taxa:", nrow(cts), "\n")
+  cat("  Samples tested:", ncol(cts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+deseq2_summary_df <- bind_rows(deseq2_summary)
+
+cat("\n=== DESeq2 Summary ===\n")
+print(deseq2_summary_df)
+```
+
+---
+
+# 2) corncob chunk
+
+```{r}
+
+library(corncob)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# corncob differential abundance analysis
+# =========================================================
+
+corncob_results <- list()
+corncob_res_tables <- list()
+corncob_tested_counts <- list()
+corncob_tested_metadata <- list()
+corncob_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running corncob for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- filtered_taxonomy[[dataset_name]]
+
+  storage.mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  meta$group <- factor(meta$group)
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(meta$group)
+
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  lib_sizes <- colSums(cts, na.rm = TRUE)
+  keep_lib <- lib_sizes > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  corncob_tested_counts[[dataset_name]] <- cts
+  corncob_tested_metadata[[dataset_name]] <- meta
+
+  # -----------------------------
+  # run corncob
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      cc <- differentialTest(
+        formula = ~ group,
+        phi.formula = ~ group,
+        formula_null = ~ 1,
+        phi.formula_null = ~ group,
+        test = "Wald",
+        boot = FALSE,
+        data = cts,
+        sample_data = meta,
+        taxa_are_rows = TRUE,
+        filter_discriminant = TRUE,
+        fdr_cutoff = 0.05
+      )
+
+      cc
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    corncob_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  corncob_results[[dataset_name]] <- fit
+
+  res_table <- data.frame(
+    taxon = names(fit$p),
+    pvalue = fit$p,
+    padj = fit$p_fdr,
+    stringsAsFactors = FALSE
+  )
+
+  if (!is.null(tax)) {
+    res_table <- res_table %>%
+      left_join(
+        tax %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  corncob_res_tables[[dataset_name]] <- res_table
+
+  n_sig <- sum(res_table$padj < 0.05, na.rm = TRUE)
+
+  corncob_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts),
+    n_taxa_tested = nrow(cts),
+    n_significant = n_sig,
+    stringsAsFactors = FALSE
+  )
+
+  cat("corncob OK\n")
+  cat("  Total tested taxa:", nrow(cts), "\n")
+  cat("  Samples tested:", ncol(cts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+corncob_summary_df <- bind_rows(corncob_summary)
+
+cat("\n=== corncob Summary ===\n")
+print(corncob_summary_df)
+```
+
+
+```{r}
+
+library(edgeR)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# edgeR differential abundance analysis
+# =========================================================
+
+edger_results <- list()
+edger_res_tables <- list()
+edger_tested_counts <- list()
+edger_tested_metadata <- list()
+edger_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running edgeR for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- filtered_taxonomy[[dataset_name]]
+
+  storage.mode(cts) <- "integer"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  meta$group <- factor(meta$group)
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(meta$group)
+
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (any(grp_tab < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  lib_sizes <- colSums(cts, na.rm = TRUE)
+  keep_lib <- lib_sizes > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  edger_tested_counts[[dataset_name]] <- cts
+  edger_tested_metadata[[dataset_name]] <- meta
+
+  # -----------------------------
+  # run edgeR
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      design <- model.matrix(~ group, data = meta)
+
+      y <- DGEList(counts = cts, samples = meta)
+      y <- calcNormFactors(y)
+
+      keep <- filterByExpr(y, design = design)
+      y <- y[keep, , keep.lib.sizes = FALSE]
+
+      if (nrow(y) == 0) {
+        stop("No taxa left after filterByExpr.")
+      }
+
+      y <- calcNormFactors(y)
+      y <- estimateDisp(y, design)
+      fit_glm <- glmQLFit(y, design)
+
+      qlf <- glmQLFTest(fit_glm, coef = 2)
+      tab <- topTags(qlf, n = Inf)$table
+
+      list(
+        y = y,
+        design = design,
+        fit = fit_glm,
+        qlf = qlf,
+        table = tab
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    edger_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  edger_results[[dataset_name]] <- fit
+
+  # exact taxa actually tested by edgeR after filterByExpr
+  edger_tested_counts[[dataset_name]] <- fit$y$counts
+  edger_tested_metadata[[dataset_name]] <- meta
+
+  # -----------------------------
+  # extract result table
+  # -----------------------------
+  res_table <- as.data.frame(fit$table)
+  res_table$taxon <- rownames(res_table)
+
+  tax_tested <- tax[rownames(fit$y$counts), , drop = FALSE]
+
+  if (!is.null(tax_tested)) {
+    res_table <- res_table %>%
+      left_join(
+        tax_tested %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  edger_res_tables[[dataset_name]] <- res_table
+
+  n_sig <- sum(res_table$FDR < 0.05, na.rm = TRUE)
+
+  edger_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(fit$y$counts),
+    n_taxa_tested = nrow(fit$y$counts),
+    n_significant = n_sig,
+    stringsAsFactors = FALSE
+  )
+
+  cat("edgeR OK\n")
+  cat("  Total tested taxa:", nrow(fit$y$counts), "\n")
+  cat("  Samples tested:", ncol(fit$y$counts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+edger_summary_df <- bind_rows(edger_summary)
+
+cat("\n=== edgeR Summary ===\n")
+print(edger_summary_df)
+```
+
+```{r message=TRUE, warning=FALSE}
+
+
+library(ALDEx2)
+library(dplyr)
+library(tibble)
+
+aldex2_results <- list()
+aldex2_res_tables <- list()
+aldex2_tested_counts <- list()
+aldex2_tested_metadata <- list()
+aldex2_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running ALDEx2 (direct) for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- filtered_taxonomy[[dataset_name]]
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  grp <- droplevels(factor(meta$group))
+
+  if (nlevels(grp) != 2) {
+    cat("Skipped:", dataset_name, "- ALDEx2 t-test workflow requires exactly 2 groups\n")
+    next
+  }
+
+  if (any(table(grp) < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  cts <- as.matrix(cts)
+  mode(cts) <- "numeric"
+  cts <- round(cts)
+  storage.mode(cts) <- "integer"
+
+  keep_lib <- colSums(cts, na.rm = TRUE) > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  grp <- droplevels(factor(meta$group))
+  if (nlevels(grp) != 2 || any(table(grp) < 2)) {
+    cat("Skipped:", dataset_name, "- group structure invalid after filtering\n")
+    next
+  }
+
+  conds <- as.character(grp)
+
+  aldex2_tested_counts[[dataset_name]] <- cts
+  aldex2_tested_metadata[[dataset_name]] <- meta
+
+  x_clr <- tryCatch(
+    {
+      aldex.clr(
+        cts,
+        conds,
+        mc.samples = 16,
+        denom = "all",
+        verbose = FALSE
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(x_clr, "error")) {
+    cat("Failed at aldex.clr:", dataset_name, "-", conditionMessage(x_clr), "\n")
+
+    aldex2_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      stage = "aldex.clr",
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(x_clr),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  x_ttest <- tryCatch(
+    {
+      aldex.ttest(
+        x_clr,
+        hist.plot = FALSE,
+        paired.test = FALSE,
+        verbose = FALSE
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(x_ttest, "error")) {
+    cat("Failed at aldex.ttest:", dataset_name, "-", conditionMessage(x_ttest), "\n")
+
+    aldex2_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      stage = "aldex.ttest",
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(x_ttest),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  x_effect <- tryCatch(
+    {
+      aldex.effect(
+        x_clr,
+        CI = TRUE,
+        verbose = FALSE,
+        include.sample.summary = FALSE,
+        paired.test = FALSE,
+        glm.conds = NULL,
+        useMC = FALSE
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(x_effect, "error")) {
+    cat("Failed at aldex.effect:", dataset_name, "-", conditionMessage(x_effect), "\n")
+
+    aldex2_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      stage = "aldex.effect",
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(x_effect),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  x_all <- data.frame(x_ttest, x_effect)
+
+  aldex2_results[[dataset_name]] <- list(
+    clr = x_clr,
+    ttest = x_ttest,
+    effect = x_effect,
+    table = x_all
+  )
+
+  res_table <- as.data.frame(x_all)
+  res_table$taxon <- rownames(res_table)
+
+  if (!is.null(tax)) {
+    res_table <- res_table %>%
+      left_join(
+        tax %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  aldex2_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(c("we.eBH", "wi.eBH", "kw.eBH", "glm.eBH"), colnames(res_table))
+
+  n_sig <- if (length(padj_col) > 0) {
+    sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE)
+  } else {
+    NA_integer_
+  }
+
+  aldex2_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    stage = "complete",
+    n_samples_tested = ncol(cts),
+    n_taxa_tested = nrow(cts),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    stringsAsFactors = FALSE
+  )
+
+  cat("ALDEx2 direct OK\n")
+  cat("  Total tested taxa:", nrow(cts), "\n")
+  cat("  Samples tested:", ncol(cts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+aldex2_summary_df <- bind_rows(aldex2_summary)
+
+cat("\n=== ALDEx2 Direct Summary ===\n")
+print(aldex2_summary_df)
+```
+
+
+```{r message=TRUE, warning=FALSE}
+library(microeco)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# ALDEx2 via microeco::trans_diff
+# =========================================================
+
+aldex2_microeco_results <- list()
+aldex2_microeco_res_tables <- list()
+aldex2_microeco_tested_counts <- list()
+aldex2_microeco_tested_metadata <- list()
+aldex2_microeco_tested_taxonomy <- list()
+aldex2_microeco_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running ALDEx2 (microeco) for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- as.data.frame(filtered_taxonomy[[dataset_name]])
+
+  storage.mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  meta$group <- factor(meta$group)
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(meta$group)
+
+  if (nlevels(meta$group) != 2) {
+    cat("Skipped:", dataset_name, "- ALDEx2_t in this setup requires exactly 2 groups\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (any(grp_tab < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  lib_sizes <- colSums(cts, na.rm = TRUE)
+  keep_lib <- lib_sizes > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  cts_df <- as.data.frame(cts)
+  meta_df <- as.data.frame(meta)
+  tax_df <- as.data.frame(tax)
+
+  aldex2_microeco_tested_counts[[dataset_name]] <- cts_df
+  aldex2_microeco_tested_metadata[[dataset_name]] <- meta_df
+  aldex2_microeco_tested_taxonomy[[dataset_name]] <- tax_df
+
+  # -----------------------------
+  # run microeco ALDEx2_t
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      mt <- microtable$new(
+        otu_table = cts_df,
+        sample_table = meta_df,
+        tax_table = tax_df
+      )
+
+      td <- trans_diff$new(
+        dataset = mt,
+        method = "ALDEx2_t",
+        group = "group",
+        taxa_level = "Genus"
+      )
+
+      list(
+        microtable = mt,
+        trans_diff = td,
+        table = as.data.frame(td$res_diff)
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    aldex2_microeco_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts_df),
+      n_taxa_tested = nrow(cts_df),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  aldex2_microeco_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$table)
+
+  taxon_col <- intersect(
+    c("Taxa", "Taxon", "taxon", "Feature", "OTU"),
+    colnames(res_table)
+  )
+
+  if (length(taxon_col) > 0) {
+    names(res_table)[names(res_table) == taxon_col[1]] <- "taxon"
+
+    res_table <- res_table %>%
+      left_join(
+        tax_df %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  aldex2_microeco_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(
+    c("P.adj", "p.adjust", "padj", "qvalue"),
+    colnames(res_table)
+  )
+
+  n_sig <- if (length(padj_col) > 0) {
+    sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE)
+  } else {
+    NA_integer_
+  }
+
+  aldex2_microeco_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts_df),
+    n_taxa_tested = nrow(cts_df),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    stringsAsFactors = FALSE
+  )
+
+  cat("ALDEx2 microeco OK\n")
+  cat("  Total tested taxa:", nrow(cts_df), "\n")
+  cat("  Samples tested:", ncol(cts_df), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+aldex2_microeco_summary_df <- bind_rows(aldex2_microeco_summary)
+
+cat("\n=== ALDEx2 microeco Summary ===\n")
+print(aldex2_microeco_summary_df)
+```
+
+```{r message=TRUE, warning=FALSE}
+library(microeco)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# metagenomeSeq via microeco::trans_diff
+# =========================================================
+
+mtgseq_microeco_results <- list()
+mtgseq_microeco_res_tables <- list()
+mtgseq_microeco_tested_counts <- list()
+mtgseq_microeco_tested_metadata <- list()
+mtgseq_microeco_tested_taxonomy <- list()
+mtgseq_microeco_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running metagenomeSeq (microeco) for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- as.data.frame(filtered_taxonomy[[dataset_name]])
+
+  storage.mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(factor(meta$group))
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  keep_lib <- colSums(cts, na.rm = TRUE) > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0 || ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- insufficient data after filtering\n")
+    next
+  }
+
+  cts_df <- as.data.frame(cts)
+  meta_df <- as.data.frame(meta)
+  tax_df <- as.data.frame(tax)
+
+  mtgseq_microeco_tested_counts[[dataset_name]] <- cts_df
+  mtgseq_microeco_tested_metadata[[dataset_name]] <- meta_df
+  mtgseq_microeco_tested_taxonomy[[dataset_name]] <- tax_df
+
+  fit <- tryCatch(
+    {
+      mt <- microtable$new(
+        otu_table = cts_df,
+        sample_table = meta_df,
+        tax_table = tax_df
+      )
+
+      td <- trans_diff$new(
+        dataset = mt,
+        method = "metagenomeSeq",
+        group = "group",
+        taxa_level = "Genus"
+      )
+
+      list(
+        microtable = mt,
+        trans_diff = td,
+        table = as.data.frame(td$res_diff)
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    mtgseq_microeco_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts_df),
+      n_taxa_tested = nrow(cts_df),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  mtgseq_microeco_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$table)
+
+  taxon_col <- intersect(c("Taxa", "Taxon", "taxon", "Feature", "OTU"), colnames(res_table))
+  if (length(taxon_col) > 0) {
+    names(res_table)[names(res_table) == taxon_col[1]] <- "taxon"
+
+    res_table <- res_table %>%
+      left_join(
+        tax_df %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  mtgseq_microeco_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(c("P.adj", "p.adjust", "padj", "qvalue"), colnames(res_table))
+  n_sig <- if (length(padj_col) > 0) sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE) else NA_integer_
+
+  mtgseq_microeco_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts_df),
+    n_taxa_tested = nrow(cts_df),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    stringsAsFactors = FALSE
+  )
+
+  cat("metagenomeSeq microeco OK\n")
+  cat("  Total tested taxa:", nrow(cts_df), "\n")
+  cat("  Samples tested:", ncol(cts_df), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+mtgseq_microeco_summary_df <- bind_rows(mtgseq_microeco_summary)
+
+cat("\n=== metagenomeSeq microeco Summary ===\n")
+print(mtgseq_microeco_summary_df)
+```
+
+
+
+```{r message=TRUE, warning=FALSE}
+library(metagenomeSeq)
+library(biomformat)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# metagenomeSeq direct: fitFeatureModel + MRfulltable
+# =========================================================
+
+mtgseq_ffm_results <- list()
+mtgseq_ffm_res_tables <- list()
+mtgseq_ffm_tested_counts <- list()
+mtgseq_ffm_tested_metadata <- list()
+mtgseq_ffm_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running metagenomeSeq (fitFeatureModel) for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- as.data.frame(filtered_taxonomy[[dataset_name]])
+
+  storage.mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(factor(meta$group))
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  keep_lib <- colSums(cts, na.rm = TRUE) > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0 || ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- insufficient data after filtering\n")
+    next
+  }
+
+  mtgseq_ffm_tested_counts[[dataset_name]] <- cts
+  mtgseq_ffm_tested_metadata[[dataset_name]] <- meta
+
+  fit <- tryCatch(
+    {
+      b <- make_biom(
+        data = cts,
+        sample_metadata = meta
+      )
+
+      mrobj <- biom2MRexperiment(b)
+
+      if (nrow(mrobj) == 0 || ncol(mrobj) == 0) {
+        stop("Empty MRexperiment object.")
+      }
+
+      p <- cumNormStatFast(mrobj, pFlag = TRUE)
+      mrobj_n <- cumNorm(mrobj, p = p)
+
+      pdata <- pData(mrobj_n)
+      pdata$group <- droplevels(factor(pdata$group))
+      pData(mrobj_n) <- pdata
+
+      mod <- model.matrix(~ 1 + group, data = pData(mrobj_n))
+      fit_ffm <- fitFeatureModel(mrobj_n, mod)
+      res_table <- MRfulltable(fit_ffm, number = nrow(mrobj_n))
+
+      list(
+        biom = b,
+        mrobj = mrobj,
+        mrobj_n = mrobj_n,
+        mod = mod,
+        fit = fit_ffm,
+        table = as.data.frame(res_table)
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    mtgseq_ffm_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  mtgseq_ffm_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$table)
+
+  taxon_col <- intersect(c("taxon", "feature", "Feature", "OTU", "rowname"), colnames(res_table))
+  if (length(taxon_col) == 0) {
+    res_table$taxon <- rownames(res_table)
+  } else {
+    names(res_table)[names(res_table) == taxon_col[1]] <- "taxon"
+  }
+
+  res_table <- res_table %>%
+    left_join(
+      tax %>% rownames_to_column("taxon"),
+      by = "taxon"
+    )
+
+  mtgseq_ffm_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(c("adjPvalues", "adjP", "padj", "qvalue"), colnames(res_table))
+  n_sig <- if (length(padj_col) > 0) sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE) else NA_integer_
+
+  mtgseq_ffm_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts),
+    n_taxa_tested = nrow(cts),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    stringsAsFactors = FALSE
+  )
+
+  cat("metagenomeSeq fitFeatureModel OK\n")
+  cat("  Total tested taxa:", nrow(cts), "\n")
+  cat("  Samples tested:", ncol(cts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+mtgseq_ffm_summary_df <- bind_rows(mtgseq_ffm_summary)
+
+cat("\n=== metagenomeSeq fitFeatureModel Summary ===\n")
+print(mtgseq_ffm_summary_df)
+```
+
+
+```{r message=TRUE, warning=FALSE}
+
+library(metagenomeSeq)
+library(Biobase)
+library(dplyr)
+library(tibble)
+
+mtgseq_zig_results <- list()
+mtgseq_zig_res_tables <- list()
+mtgseq_zig_tested_counts <- list()
+mtgseq_zig_tested_metadata <- list()
+mtgseq_zig_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running metagenomeSeq (fitZig) for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta_full <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax <- as.data.frame(filtered_taxonomy[[dataset_name]])
+
+  mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta_full)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta_full$group) & meta_full$group != ""
+  meta_full <- meta_full[keep_samples, , drop = FALSE]
+  cts <- cts[, rownames(meta_full), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  keep_lib <- colSums(cts, na.rm = TRUE) > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta_full <- meta_full[colnames(cts), , drop = FALSE]
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0 || ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- insufficient data after filtering\n")
+    next
+  }
+
+  meta <- data.frame(group = factor(meta_full$group))
+  rownames(meta) <- rownames(meta_full)
+  meta$group <- droplevels(meta$group)
+
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  if (any(table(meta$group) < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  mtgseq_zig_tested_counts[[dataset_name]] <- cts
+  mtgseq_zig_tested_metadata[[dataset_name]] <- meta
+
+  fit <- tryCatch(
+    {
+      pheno <- AnnotatedDataFrame(meta)
+
+      mrobj <- newMRexperiment(
+        counts = cts,
+        phenoData = pheno
+      )
+
+      if (nrow(MRcounts(mrobj)) == 0 || ncol(MRcounts(mrobj)) == 0) {
+        stop("Empty MRexperiment object.")
+      }
+
+      p <- cumNormStatFast(mrobj, pFlag = TRUE)
+      mrobj_n <- cumNorm(mrobj, p = p)
+
+      pdata <- pData(mrobj_n)
+      pdata$group <- droplevels(factor(as.character(pdata$group)))
+      pData(mrobj_n) <- pdata
+
+      mod <- model.matrix(~ 1 + group, data = pData(mrobj_n))
+
+      settings <- zigControl(maxit = 50, verbose = TRUE)
+      zigfit <- fitZig(
+        obj = mrobj_n,
+        mod = mod,
+        useCSSoffset = TRUE,
+        control = settings
+      )
+
+      zig_tab <- MRcoefs(zigfit, number = nrow(MRcounts(mrobj_n)))
+
+      list(
+        mrobj = mrobj,
+        mrobj_n = mrobj_n,
+        mod = mod,
+        fit = zigfit,
+        table = as.data.frame(zig_tab)
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    mtgseq_zig_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts),
+      n_taxa_tested = nrow(cts),
+      n_significant = NA,
+      padj_column_used = NA,
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  mtgseq_zig_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$table)
+
+  taxon_col <- intersect(c("taxon", "feature", "Feature", "OTU", "rowname"), colnames(res_table))
+  if (length(taxon_col) == 0) {
+    res_table$taxon <- rownames(res_table)
+  } else {
+    names(res_table)[names(res_table) == taxon_col[1]] <- "taxon"
+  }
+
+  res_table <- res_table %>%
+    left_join(
+      tax %>% rownames_to_column("taxon"),
+      by = "taxon"
+    )
+
+  mtgseq_zig_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(c("adjPvalues", "adjP", "padj", "qvalue"), colnames(res_table))
+  n_sig <- if (length(padj_col) > 0) {
+    sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE)
+  } else {
+    NA_integer_
+  }
+
+  mtgseq_zig_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts),
+    n_taxa_tested = nrow(cts),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    message = NA,
+    stringsAsFactors = FALSE
+  )
+
+  cat("metagenomeSeq fitZig OK\n")
+  cat("  Total tested taxa:", nrow(cts), "\n")
+  cat("  Samples tested:", ncol(cts), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+mtgseq_zig_summary_df <- bind_rows(mtgseq_zig_summary)
+
+cat("\n=== metagenomeSeq fitZig Summary ===\n")
+print(mtgseq_zig_summary_df)
+```
+
+
+```{r}
+
+library(microeco)
+library(dplyr)
+library(tibble)
+
+# =========================================================
+# metastat via microeco::trans_diff
+# =========================================================
+
+metastat_results <- list()
+metastat_res_tables <- list()
+metastat_tested_counts <- list()
+metastat_tested_metadata <- list()
+metastat_tested_taxonomy <- list()
+metastat_summary <- list()
+
+for (dataset_name in names(filtered_matrices)) {
+  cat("\n====================================\n")
+  cat("Running metastat for:", dataset_name, "\n")
+  cat("====================================\n")
+
+  cts <- as.matrix(filtered_matrices[[dataset_name]])
+  meta <- as.data.frame(filtered_metadata[[dataset_name]])
+  tax  <- as.data.frame(filtered_taxonomy[[dataset_name]])
+
+  storage.mode(cts) <- "numeric"
+
+  if (!"group" %in% colnames(meta)) {
+    cat("Skipped:", dataset_name, "- no 'group' column in metadata\n")
+    next
+  }
+
+  keep_samples <- !is.na(meta$group) & meta$group != ""
+  meta <- meta[keep_samples, , drop = FALSE]
+  cts  <- cts[, rownames(meta), drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 samples\n")
+    next
+  }
+
+  meta$group <- droplevels(factor(meta$group))
+
+  if (nlevels(meta$group) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 groups\n")
+    next
+  }
+
+  grp_tab <- table(meta$group)
+  if (any(grp_tab < 2)) {
+    cat("Skipped:", dataset_name, "- at least one group has < 2 samples\n")
+    next
+  }
+
+  keep_lib <- colSums(cts, na.rm = TRUE) > 0
+  cts <- cts[, keep_lib, drop = FALSE]
+  meta <- meta[colnames(cts), , drop = FALSE]
+
+  if (ncol(cts) < 2) {
+    cat("Skipped:", dataset_name, "- fewer than 2 non-zero library samples\n")
+    next
+  }
+
+  keep_taxa <- rowSums(cts, na.rm = TRUE) > 0
+  cts <- cts[keep_taxa, , drop = FALSE]
+  tax <- tax[rownames(cts), , drop = FALSE]
+
+  if (nrow(cts) == 0) {
+    cat("Skipped:", dataset_name, "- no taxa left after zero-count filtering\n")
+    next
+  }
+
+  if (nlevels(meta$group) != 2) {
+    cat("Skipped:", dataset_name, "- metastat in this setup requires exactly 2 groups\n")
+    next
+  }
+
+  cts_df <- as.data.frame(cts)
+  meta_df <- data.frame(
+    group = meta$group,
+    row.names = rownames(meta),
+    stringsAsFactors = FALSE
+  )
+  tax_df <- as.data.frame(tax)
+
+  metastat_tested_counts[[dataset_name]] <- cts_df
+  metastat_tested_metadata[[dataset_name]] <- meta_df
+  metastat_tested_taxonomy[[dataset_name]] <- tax_df
+
+  # -----------------------------
+  # run metastat
+  # -----------------------------
+  fit <- tryCatch(
+    {
+      mt <- microtable$new(
+        otu_table = cts_df,
+        sample_table = meta_df,
+        tax_table = tax_df
+      )
+
+      td <- trans_diff$new(
+        dataset = mt,
+        method = "metastat",
+        group = "group",
+        taxa_level = "Genus"
+      )
+
+      list(
+        microtable = mt,
+        trans_diff = td,
+        table = as.data.frame(td$res_diff)
+      )
+    },
+    error = function(e) e
+  )
+
+  if (inherits(fit, "error")) {
+    cat("Failed:", dataset_name, "-", conditionMessage(fit), "\n")
+
+    metastat_summary[[dataset_name]] <- data.frame(
+      dataset = dataset_name,
+      success = FALSE,
+      n_samples_tested = ncol(cts_df),
+      n_taxa_tested = nrow(cts_df),
+      message = conditionMessage(fit),
+      stringsAsFactors = FALSE
+    )
+    next
+  }
+
+  metastat_results[[dataset_name]] <- fit
+
+  res_table <- as.data.frame(fit$table)
+
+  taxon_col <- intersect(
+    c("Taxa", "Taxon", "taxon", "Feature", "OTU"),
+    colnames(res_table)
+  )
+
+  if (length(taxon_col) > 0) {
+    names(res_table)[names(res_table) == taxon_col[1]] <- "taxon"
+
+    res_table <- res_table %>%
+      left_join(
+        tax_df %>% rownames_to_column("taxon"),
+        by = "taxon"
+      )
+  }
+
+  metastat_res_tables[[dataset_name]] <- res_table
+
+  padj_col <- intersect(
+    c("P.adj", "p.adjust", "padj", "qvalue"),
+    colnames(res_table)
+  )
+
+  n_sig <- if (length(padj_col) > 0) {
+    sum(res_table[[padj_col[1]]] < 0.05, na.rm = TRUE)
+  } else {
+    NA_integer_
+  }
+
+  metastat_summary[[dataset_name]] <- data.frame(
+    dataset = dataset_name,
+    success = TRUE,
+    n_samples_tested = ncol(cts_df),
+    n_taxa_tested = nrow(cts_df),
+    n_significant = n_sig,
+    padj_column_used = ifelse(length(padj_col) > 0, padj_col[1], NA),
+    stringsAsFactors = FALSE
+  )
+
+  cat("metastat OK\n")
+  cat("  Total tested taxa:", nrow(cts_df), "\n")
+  cat("  Samples tested:", ncol(cts_df), "\n")
+  cat("  Significant taxa:", n_sig, "\n")
+}
+
+metastat_summary_df <- bind_rows(metastat_summary)
+
+cat("\n=== metastat Summary ===\n")
+print(metastat_summary_df)
+```

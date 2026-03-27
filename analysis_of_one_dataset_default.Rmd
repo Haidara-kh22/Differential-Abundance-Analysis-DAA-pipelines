@@ -1,0 +1,364 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r}
+```
+
+
+```{r}
+setwd("test_WGS/")
+```
+
+
+```{r}
+cts_tsv<- read_tsv("bacteria_merge_microbiota_den.tsv")
+cts_df <- cts_tsv %>%
+  group_by(taxonomy_path, sample) %>%
+  summarise(reads = sum(reads), .groups = "drop") %>%
+  pivot_wider(
+    names_from = sample,
+    values_from = reads,
+    values_fill = 0
+  ) %>%
+  column_to_rownames("taxonomy_path")
+metadata<- read.csv("metadata.csv", row.names = 1)
+colnames(cts_df)==rownames(metadata)
+x<- intersect(colnames(cts_df),rownames(metadata))
+metadata<- metadata[x,]
+keep<- rowSums(cts_df>= 10) >=3 
+cts_df_f<- cts_df[keep,]
+extract_taxonomy_df <- function(taxa_names) {
+    get_rank <- function(x, rank_letter) {
+        out <- sub(
+            paste0(".*(?:^|\\|)", rank_letter, ":([^|]*).*"),
+            "\\1",
+            x
+        )
+        out[!grepl(paste0("(?:^|\\|)", rank_letter, ":"), x)] <- NA
+        out[out == ""] <- NA
+        out
+    }
+
+    tax_df <- data.frame(
+        Kingdom = get_rank(taxa_names, "k"),
+        Phylum  = get_rank(taxa_names, "p"),
+        Class   = get_rank(taxa_names, "c"),
+        Order   = get_rank(taxa_names, "o"),
+        Family  = get_rank(taxa_names, "f"),
+        Genus   = get_rank(taxa_names, "g"),
+        Specie  = get_rank(taxa_names, "s"),
+        stringsAsFactors = FALSE,
+        row.names = taxa_names
+    )
+
+    tax_df
+}
+
+taxa<- extract_taxonomy_df(rownames(cts_df))
+head(taxa)
+head(cts_df)
+
+library(phyloseq)
+
+
+OTU  <- otu_table(as.matrix(cts_df), taxa_are_rows = TRUE)
+TAX  <- tax_table(as.matrix(taxa))
+META <- sample_data(metadata)
+
+ps <- phyloseq(OTU, TAX, META)
+all(colnames(cts_df)%in% rownames(metadata))
+head(rownames(cts_df))
+```
+
+
+```{r}
+ps_g<- tax_glom(ps, taxrank = "Genus")
+cts_g<-data.frame(otu_table(ps_g))
+keep<- rowSums(cts_g>= 10) >=3 
+cts_g_f<- t(cts_g[keep,])
+taxa<- data.frame(tax_table(ps_g))
+new_ids <- paste0("Taxon", seq_len(ntaxa(ps_g)))
+
+# assign same IDs everywhere inside phyloseq
+taxa_names(ps_g) <- new_ids
+rownames(tax_table(ps_g)) <- new_ids
+head(taxa_names(ps_g))
+head(rownames(tax_table(ps_g)))
+identical(taxa_names(ps_g), rownames(tax_table(ps_g)))
+
+cts_g <- as(otu_table(ps_g), "matrix")
+if (!taxa_are_rows(ps_g)) {
+  cts_g <- t(cts_g)
+}
+
+keep <- rowSums(cts_g >= 10) >= 3
+ps_g_f <- prune_taxa(keep, ps_g)
+cts_final<- otu_table(ps_g_f)
+taxa <- as.data.frame(tax_table(ps_g_f))
+head(cts_g)
+
+head(cts_final)
+
+
+###### Metagenomeseq ######
+# appraoach one: using microeco package
+
+library(microeco)
+mt<- microtable$new(
+    otu_table    = data.frame(cts_final),
+    sample_table = metadata,
+    tax_table    = taxa)
+
+td <- trans_diff$new(
+        dataset    = mt,
+        method     = "metagenomeSeq",
+        group      = "group",
+        alpha      = 0.05,
+        taxa_level = "Genus"
+    )
+res_mtgseq_microeco <- as.data.frame(td$res_diff)
+
+n_sig <- sum(res_mtgseq_microeco$P.adj < 0.05, na.rm = TRUE)
+
+
+#approach 2: using metagenomeseq lib firsst with fitZig(Zero inflated gaussian)
+
+library(metagenomeSeq)
+library(biomformat)
+
+b <- make_biom(data = cts_final, sample_metadata = metadata)
+mrobj <- biom2MRexperiment(b)
+
+# 7) filter / normalize
+
+p <- cumNormStatFast(mrobj, pFlag = TRUE)
+mrobj_n <- cumNorm(mrobj, p = p)
+
+# # 8) model
+# mod <- model.matrix(~ 1 + group, data = pData(mrobj_n))
+# 
+# settings <- zigControl(maxit = 50, verbose = TRUE)
+# zigfit   <- fitZig(obj = mrobj_n, mod = mod, useCSSoffset = TRUE, control = settings)
+
+# res_zig      <- MRcoefs(zigfit, number = nrow(mrobj_n))
+# head(res_zig)
+# head(res_zig)
+
+
+# here using the fitFeatureModel (using zero inflated lognormal dist)
+fit_ffm <- fitFeatureModel(mrobj_n, mod)
+res_table_mtgseq <- MRfulltable(fit_ffm, number = nrow(mrobj_n))
+
+# variance filter to make things ready for ancombc (if variance of thaxa in one group = 0 will give an error)
+library(ANCOMBC)
+filter_zero_var_within_group <- function(cts, group) {
+    group <- droplevels(factor(group))
+    var_by_group <- sapply(levels(group), function(g) {
+        idx <- which(group == g)
+        if (length(idx) <= 1) {
+            rep(0, nrow(cts))
+        } else {
+            apply(cts[, idx, drop = FALSE], 1, var)
+        }
+    })
+    if (is.vector(var_by_group)) {
+        var_by_group <- matrix(var_by_group, ncol = 1)
+    }
+    keep <- apply(var_by_group, 1, function(x) all(!is.na(x) & x > 0))
+    cts[keep, , drop = FALSE]
+}
+
+
+cts_final_zv<- filter_zero_var_within_group(cts_final, group = metadata$group)
+taxa_zv<- taxa[rownames(cts_final_zv),]
+head(taxa_zv)
+ps_g_f@otu_table<-cts_final_zv
+tax_mat <- as.matrix(taxa_zv)
+mode(tax_mat) <- "character"
+rownames(tax_mat) <- rownames(taxa_zv)
+colnames(tax_mat) <- colnames(taxa_zv)
+tax_mat <- subset(tax_mat, select = -Specie)
+head(tax_mat)
+
+head(taxa_zv)
+
+zv<- c("Taxon468", "Taxon648", "Taxon708", "Taxon1626", "Taxon1627", "Taxon2215", "Taxon2547","Taxon1125")
+tax_mat <- tax_mat[!rownames(tax_mat) %in% zv,]
+cts_final_zv<- cts_final_zv[!rownames(cts_final_zv) %in% zv,]
+
+tax_zv <- tax_table(tax_mat)
+
+ps_g_Zv <- phyloseq(cts_final_zv, taxa_zv, META)
+out <- ancombc2(
+  data         = ps_g_Zv,
+  tax_level    = NULL,
+  fix_formula  = "group",
+  rand_formula = NULL,
+  p_adj_method = "BH",
+  prv_cut      = 0,
+  lib_cut      = 0,
+  group        = "group",
+  struc_zero   = TRUE,
+  pseudo_sens  = TRUE,
+  alpha        = 0.05,
+  verbose      = FALSE
+)
+res_ancom <- out$res
+
+###### ALDEx2 (using microeco) ######
+
+library(ALDEx2)
+
+td_aldex2 <- trans_diff$new(
+        dataset    = mt,
+        method     = "ALDEx2_t",
+        group      = "group",
+        alpha      = 0.05,
+        taxa_level = "Genus"
+    )
+res_aldex2_microeco <- as.data.frame(td_aldex2$res_diff)
+
+n_sig <- sum(res_aldex2_microeco$P.adj < 0.05, na.rm = TRUE)
+
+
+###### aldex2 (using original pipeline) ######
+
+cts <- as(otu_table(ps_g_f), "matrix")
+
+if (!taxa_are_rows(ps_g_f)) {
+  cts <- t(cts)
+}
+meta <- data.frame(sample_data(ps_g_f))
+conds <- meta$group
+x <- aldex.clr(cts, conds, mc.samples = 128, denom = "all", verbose = TRUE)
+res_aldex <- aldex.ttest(x, paired.test = FALSE)
+eff <- aldex.effect(x)
+res_df_aldex <- data.frame(res_aldex, eff)
+head(res_df_aldex)
+
+
+
+###### LinDA ######
+
+# approach 1: using microeco
+
+td_linda <- trans_diff$new(
+        dataset    = mt,
+        method     = "linda",
+        group      = "group",
+        alpha      = 0.05,
+        taxa_level = "Genus"
+    )
+res_linda_microeco <- as.data.frame(td_linda$res_diff)
+
+n_sig <- sum(res_linda_microeco$P.adj < 0.05, na.rm = TRUE)
+
+# using original package:
+
+library(MicrobiomeStat)
+
+# counts: taxa in rows, samples in columns
+otu <- as(otu_table(ps_g_f), "matrix")
+if (!taxa_are_rows(ps_g_f)) {
+  otu <- t(otu)
+}
+
+meta <- data.frame(sample_data(ps_g_f))
+
+depth <- colSums(otu)
+
+fit <- linda(
+  feature.dat = otu,
+  meta.dat = meta,
+  formula = "~ group"
+)
+
+res_linda <- fit$output
+head(res_linda)
+```
+
+
+```{r}
+library(corncob)
+cc <- differentialTest(
+            formula = ~group,
+            phi.formula = ~group,
+            formula_null = ~1,
+            phi.formula_null = ~group,
+            test = "Wald",
+            boot = FALSE,
+            data = data.frame(cts_final),
+            sample_data = metadata,
+            taxa_are_rows = TRUE,
+            filter_discriminant = TRUE,
+            fdr_cutoff = 0.05
+            )
+
+res_cc <- data.frame(
+    taxon = names(cc$p),
+    padj  = cc$p_fdr
+    )
+
+n_sig <- sum(res_cc$padj < 0.05, na.rm = TRUE)
+
+library(DESeq2)
+cts_final<- as(cts_final, "matrix")
+dds<- DESeqDataSetFromMatrix(countData = cts_final,
+                             colData = metadata,
+                                design = ~group)
+
+dds <- DESeq(dds, quiet = TRUE)
+res_deseq <- results(dds)
+res_deseq <- as.data.frame(res_deseq)
+
+
+
+###### mtgseq (fitzig) ######
+library(metagenomeSeq)
+library(biomformat)
+
+b <- make_biom(data = cts_final, sample_metadata = metadata)
+mrobj <- biom2MRexperiment(b)
+
+# 7) filter / normalize
+
+p <- cumNormStatFast(mrobj, pFlag = TRUE)
+mrobj_n <- cumNorm(mrobj, p = p)
+
+# 8) model
+mod <- model.matrix(~ 1 + group, data = pData(mrobj_n))
+
+settings <- zigControl(maxit = 50, verbose = TRUE)
+zigfit   <- fitZig(obj = mrobj_n, mod = mod, useCSSoffset = TRUE, control = settings)
+res_zig      <- MRcoefs(zigfit, number = nrow(mrobj_n))
+head(res_zig)
+head(res_zig)
+
+
+###### edgeR #####
+
+library(edgeR)
+
+cts <- as(otu_table(ps_g_f), "matrix")
+if (!taxa_are_rows(ps_g_f)) {
+  cts <- t(cts)
+}
+
+
+meta <- data.frame(sample_data(ps_g_f))
+group <- factor(meta$group)
+y <- DGEList(counts = cts, group = group)
+
+y <- edgeR::calcNormFactors(y)
+y <- estimateDisp(y)
+et <- exactTest(y)
+
+res_df <- topTags(et, n = Inf)$table
+head(res_df)
+
+```
